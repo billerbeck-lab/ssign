@@ -10,14 +10,23 @@ import pytest
 from cross_validate_predictions import cross_validate
 
 
-def _dlp_row(locus, ext_prob, om_prob=0.0):
+def _dlp_row(locus, ext_prob, om_prob=0.0, **probs):
+    """A DeepLocPro row with exactly the columns run_deeplocpro.py emits.
+
+    It emits one probability per class and no summary of them. This helper used to
+    supply `max_localization` and `max_probability` too, which production never
+    produces -- so every test ran against a field the pipeline could not have, and the
+    fallback that silently substituted the extracellular probability was never
+    exercised. Do not add keys here that run_deeplocpro.py does not write.
+    """
     return {
         "locus_tag": locus,
+        "predicted_localization": "Extracellular" if ext_prob >= 0.5 else "Cytoplasmic",
         "extracellular_prob": str(ext_prob),
-        "outer_membrane_prob": str(om_prob),
-        "predicted_localization": "Extracellular" if ext_prob >= 0.5 else "Cytoplasm",
-        "max_localization": "Extracellular" if ext_prob >= 0.5 else "Cytoplasm",
-        "max_probability": str(max(ext_prob, om_prob)),
+        "outer_membrane_prob": str(probs.get("outer_membrane_prob", om_prob)),
+        "periplasmic_prob": str(probs.get("periplasmic_prob", 0.0)),
+        "cytoplasmic_prob": str(probs.get("cytoplasmic_prob", 0.0)),
+        "cytoplasmic_membrane_prob": str(probs.get("cytoplasmic_membrane_prob", 0.0)),
     }
 
 
@@ -315,3 +324,51 @@ class TestOutputShape:
     def test_sample_id_propagated(self):
         rows = _run(dlp={"G1": _dlp_row("G1", 0.95)})
         assert rows[0]["sample_id"] == "sample1"
+
+
+class TestDlpMaxColumns:
+    """`dlp_max_probability` must be the largest class probability, not a stand-in.
+
+    Regression for a bug shipped in v1.0.0: `dlp.get("max_probability", ext_prob)` fell
+    back to the extracellular probability because run_deeplocpro.py emits no such key,
+    so the column silently reported the extracellular probability for every protein.
+    On a real 4,423-protein run it was byte-identical to `dlp_extracellular_prob` and
+    matched the true row max only for the proteins that happened to be Extracellular.
+    """
+
+    def test_max_is_the_winning_class_not_extracellular(self):
+        # A cytoplasmic protein: extracellular is the SMALLEST of the five.
+        row = _dlp_row("g1", 0.01, om_prob=0.04, periplasmic_prob=0.05, cytoplasmic_prob=0.88)
+        out = _run(dlp={"g1": row})[0]
+        assert out["dlp_max_probability"] == pytest.approx(0.88)
+        assert out["dlp_max_localization"] == "Cytoplasmic"
+        assert out["dlp_extracellular_prob"] == pytest.approx(0.01)
+
+    def test_max_agrees_with_extracellular_when_extracellular_wins(self):
+        row = _dlp_row("g1", 0.93, om_prob=0.04)
+        out = _run(dlp={"g1": row})[0]
+        assert out["dlp_max_probability"] == pytest.approx(0.93)
+        assert out["dlp_max_localization"] == "Extracellular"
+
+    @pytest.mark.parametrize(
+        "winner,column",
+        [
+            ("Periplasmic", "periplasmic_prob"),
+            ("Outer Membrane", "outer_membrane_prob"),
+            ("Cytoplasmic Membrane", "cytoplasmic_membrane_prob"),
+            ("Cytoplasmic", "cytoplasmic_prob"),
+        ],
+    )
+    def test_every_class_can_win(self, winner, column):
+        row = _dlp_row("g1", 0.02, **{column: 0.71})
+        out = _run(dlp={"g1": row})[0]
+        assert out["dlp_max_localization"] == winner
+        assert out["dlp_max_probability"] == pytest.approx(0.71)
+
+    def test_skipped_protein_keeps_its_label_and_reports_no_probability(self):
+        # DeepLocPro emits all-zero probabilities for sequences it declined to predict.
+        row = _dlp_row("g1", 0.0)
+        row["predicted_localization"] = "Not predicted (too long)"
+        out = _run(dlp={"g1": row})[0]
+        assert out["dlp_max_localization"] == "Not predicted (too long)"
+        assert out["dlp_max_probability"] == ""
