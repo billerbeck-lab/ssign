@@ -128,6 +128,38 @@ def _dlp_flag(
     return ext_prob >= conf_threshold, ext_prob
 
 
+DLP_PROBABILITY_COLUMNS = {
+    "Extracellular": "extracellular_prob",
+    "Periplasmic": "periplasmic_prob",
+    "Outer Membrane": "outer_membrane_prob",
+    "Cytoplasmic": "cytoplasmic_prob",
+    "Cytoplasmic Membrane": "cytoplasmic_membrane_prob",
+}
+
+
+def _dlp_max(dlp_row: dict) -> tuple:
+    """(max_localization, max_probability) over DeepLocPro's five classes.
+
+    run_deeplocpro.py emits one probability per class and no summary of them, so this
+    has to be derived. It previously was not: both fields fell back to defaults that
+    always fired, and `dlp_max_probability` silently carried the extracellular
+    probability for every protein — correct only for the proteins whose winning class
+    happens to be Extracellular.
+
+    Returns the row's own `predicted_localization` and an empty probability when no
+    class has a positive score, which is the case for proteins DeepLocPro skipped as
+    too long (all five probabilities are 0.0).
+    """
+    scored = [
+        (_float_or_zero(dlp_row.get(column, 0)), localization)
+        for localization, column in DLP_PROBABILITY_COLUMNS.items()
+    ]
+    probability, localization = max(scored)
+    if probability <= 0:
+        return dlp_row.get("predicted_localization", ""), ""
+    return localization, probability
+
+
 def _dse_flag(dse_row: dict) -> tuple:
     """(is_secreted_by_dse, dse_ss_type, dse_max_prob, t3ss_flagged).
 
@@ -224,6 +256,7 @@ def cross_validate(
 
         ss_type, gene_name = ss_component_info.get(locus, ("", ""))
         dlp_secreted, ext_prob = _dlp_flag(dlp, conf_threshold, ss_type, gene_name)
+        max_localization, max_probability = _dlp_max(dlp)
         dse_secreted, dse_type, dse_max, t3ss_flagged = _dse_flag(dse)
         sp_supports, sp_pred, sp_prob = _signalp_supports(sp)
 
@@ -240,8 +273,8 @@ def cross_validate(
             "sample_id": sample_id,
             "predicted_localization": dlp.get("predicted_localization", ""),
             "dlp_extracellular_prob": ext_prob,
-            "dlp_max_localization": dlp.get("max_localization", dlp.get("predicted_localization", "")),
-            "dlp_max_probability": dlp.get("max_probability", ext_prob),
+            "dlp_max_localization": max_localization,
+            "dlp_max_probability": max_probability,
             "periplasmic_prob": dlp.get("periplasmic_prob", ""),
             "outer_membrane_prob": dlp.get("outer_membrane_prob", ""),
             "cytoplasmic_prob": dlp.get("cytoplasmic_prob", ""),
